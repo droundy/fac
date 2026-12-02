@@ -127,9 +127,23 @@ fn kind_of(m: &std::fs::Metadata) -> Option<FileKind> {
 #[cfg(not(unix))]
 pub fn stat(f: &std::path::Path) -> std::io::Result<HashStat> {
     let s = std::fs::symlink_metadata(f)?;
+    #[cfg(windows)]
+    let (time, time_ns) = {
+        use std::os::windows::fs::MetadataExt;
+        // Windows counts 100 ns ticks from 1601. HashStat stores Unix seconds and 10 ns units.
+        const TICKS_PER_SECOND: u64 = 10_000_000;
+        const UNIX_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+        let ticks = s.last_write_time();
+        (
+            (ticks / TICKS_PER_SECOND) as i64 - UNIX_EPOCH_OFFSET_SECS,
+            ((ticks % TICKS_PER_SECOND) * 10) as i32,
+        )
+    };
+    #[cfg(not(windows))]
+    let (time, time_ns) = (0, 0);
     Ok(HashStat {
-        time: 0,
-        time_ns: 0,
+        time,
+        time_ns,
         size: s.len() as u32,
         hash: 0,
         kind: kind_of(&s),
@@ -153,6 +167,28 @@ pub fn hashstat(f: &std::path::Path) -> std::io::Result<HashStat> {
     let mut hs = stat(f)?;
     hs.hash(f)?;
     Ok(hs)
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_stat_detects_stale_same_size_contents() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let modified = std::fs::symlink_metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let actual = hashstat(&path).unwrap();
+    assert_eq!(actual.time, since_epoch.as_secs() as i64);
+    assert_eq!(actual.time_ns, (since_epoch.subsec_nanos() / 10) as i32);
+
+    let old = HashStat {
+        time: 0,
+        time_ns: 0,
+        hash: actual.hash ^ 1,
+        ..actual
+    };
+    assert!(!HashStat::empty().matches(&path, &old));
 }
 
 impl HashStat {
